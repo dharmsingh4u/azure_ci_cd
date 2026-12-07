@@ -1,0 +1,98 @@
+name: Build and deploy to Azure Container Apps
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # needed to sign in to Azure without a stored password
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: chatbot-rg
+  ACR_NAME: ${{ vars.ACR_NAME }}
+  CONTAINERAPP_ENV: chatbot-env
+  CONTAINERAPP_NAME: chatbot-app
+  PULL_IDENTITY: chatbot-pull-identity
+  IMAGE_NAME: chatbot-app
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Create the container registry (no change if it already exists)
+        run: |
+          az acr create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$ACR_NAME" \
+            --sku Basic \
+            --output none
+
+      - name: Build and push the image
+        run: |
+          az acr login --name "$ACR_NAME"
+          IMAGE="$ACR_NAME.azurecr.io/$IMAGE_NAME:$GITHUB_SHA"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install the Container Apps CLI extension
+        run: az extension add --name containerapp --upgrade
+
+      - name: Create the Container Apps environment if missing
+        run: |
+          if ! az containerapp env show -g "$RESOURCE_GROUP" -n "$CONTAINERAPP_ENV" --output none 2>/dev/null; then
+            az containerapp env create -g "$RESOURCE_GROUP" -n "$CONTAINERAPP_ENV" \
+              --location "$(az group show -n "$RESOURCE_GROUP" --query location -o tsv)" \
+              --output none
+          fi
+
+      - name: Create or update the container app
+        run: |
+          IMAGE="$ACR_NAME.azurecr.io/$IMAGE_NAME:$GITHUB_SHA"
+          if az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINERAPP_NAME" --output none 2>/dev/null; then
+            # Only the image changes, so env variables you added in Azure are kept.
+            az containerapp update -g "$RESOURCE_GROUP" -n "$CONTAINERAPP_NAME" \
+              --image "$IMAGE" --output none
+          else
+            IDENTITY_ID=$(az identity show -g "$RESOURCE_GROUP" -n "$PULL_IDENTITY" --query id -o tsv)
+            az containerapp create -g "$RESOURCE_GROUP" -n "$CONTAINERAPP_NAME" \
+              --environment "$CONTAINERAPP_ENV" \
+              --image "$IMAGE" \
+              --user-assigned "$IDENTITY_ID" \
+              --registry-identity "$IDENTITY_ID" \
+              --registry-server "$ACR_NAME.azurecr.io" \
+              --ingress external \
+              --target-port 8000 \
+              --output none
+          fi
+
+      - name: Check that the app responds
+        run: |
+          FQDN=$(az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINERAPP_NAME" \
+            --query properties.configuration.ingress.fqdn -o tsv)
+          curl --fail --silent --show-error --retry 10 --retry-delay 10 --retry-all-errors "https://$FQDN/health"
+          echo
+          echo "App URL: https://$FQDN/docs" >> "$GITHUB_STEP_SUMMARY"
