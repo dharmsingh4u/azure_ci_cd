@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RESOURCE_GROUP: chatbot-rg
+  RESOURCE_GROUP: azure_cicd
   ACR_NAME: ${{ vars.ACR_NAME }}
   CONTAINERAPP_ENV: chatbot-env
   CONTAINERAPP_NAME: chatbot-app

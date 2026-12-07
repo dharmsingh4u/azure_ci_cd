@@ -2,8 +2,8 @@
 # Usage: .\setup-azure.ps1 -Repo "your-github-user/your-repo"
 param(
     [Parameter(Mandatory = $true)][string]$Repo,
-    [string]$Location = "eastus",
-    [string]$ResourceGroup = "chatbot-rg",
+    [string]$Location = "eastus2",
+    [string]$ResourceGroup = "azure_cicd",
     # Only needed if the pipeline login fails: paste the subject shown in the error.
     [string]$Subject
 )
