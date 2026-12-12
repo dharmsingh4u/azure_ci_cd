@@ -1,0 +1,114 @@
+name: Build and deploy to Azure Kubernetes Service
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # needed to sign in to Azure without a stored password
+  contents: read
+
+concurrency:
+  group: deploy-aks
+  cancel-in-progress: false
+
+# Everything lives in the azure_cicd resource group.
+env:
+  RESOURCE_GROUP: azure_cicd
+  ACR_NAME: ${{ vars.ACR_NAME }}
+  AKS_NAME: chatbot-aks
+  AKS_VM_SIZE: Standard_D2s_v3
+  IMAGE_NAME: chatbot-app
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Create the container registry (no change if it already exists)
+        run: |
+          az acr create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$ACR_NAME" \
+            --sku Basic \
+            --output none
+
+      - name: Build the image in Azure and push it to the registry
+        run: |
+          az acr build \
+            --registry "$ACR_NAME" \
+            --image "$IMAGE_NAME:$GITHUB_SHA" \
+            .
+
+      - name: Create the AKS cluster if it does not exist (about 5-10 minutes)
+        run: |
+          if az aks show -g "$RESOURCE_GROUP" -n "$AKS_NAME" --output none 2>/dev/null; then
+            echo "Cluster $AKS_NAME already exists."
+          else
+            ssh-keygen -t rsa -b 4096 -f "$RUNNER_TEMP/aks_key" -N "" -q
+            az aks create \
+              --resource-group "$RESOURCE_GROUP" \
+              --name "$AKS_NAME" \
+              --node-count 1 \
+              --node-vm-size "$AKS_VM_SIZE" \
+              --ssh-key-value "$RUNNER_TEMP/aks_key.pub" \
+              --attach-acr "$ACR_NAME" \
+              --output none
+          fi
+
+      - name: Connect kubectl to the cluster
+        run: |
+          az aks get-credentials -g "$RESOURCE_GROUP" -n "$AKS_NAME" --overwrite-existing
+          kubectl get nodes
+
+      - name: Create or update the app secrets in the cluster
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
+        run: |
+          # Keys come from GitHub secrets. If a GitHub secret is not set, the
+          # secret already in the cluster is kept (OpenAI is required, LangSmith is optional).
+          if [ -n "$OPENAI_API_KEY" ]; then
+            kubectl create secret generic chatbot-secrets \
+              --from-literal=OPENAI_API_KEY="$OPENAI_API_KEY" \
+              --dry-run=client -o yaml | kubectl apply -f -
+          elif ! kubectl get secret chatbot-secrets --output name; then
+            echo "::error::No OpenAI key. Add the GitHub secret OPENAI_API_KEY (or create chatbot-secrets in the cluster)."
+            exit 1
+          fi
+          if [ -n "$LANGSMITH_API_KEY" ]; then
+            kubectl create secret generic langsmith-secrets \
+              --from-literal=LANGSMITH_API_KEY="$LANGSMITH_API_KEY" \
+              --dry-run=client -o yaml | kubectl apply -f -
+          fi
+
+      - name: Deploy to the cluster
+        run: |
+          sed -e "s|ACR_PLACEHOLDER|$ACR_NAME.azurecr.io|" \
+              -e "s|TAG_PLACEHOLDER|$GITHUB_SHA|" \
+              k8s/deployment.yaml | kubectl apply -f -
+          kubectl apply -f k8s/service.yaml
+          kubectl rollout status deployment/chatbot-app --timeout=300s
+
+      - name: Check that the app responds
+        run: |
+          for i in $(seq 1 30); do
+            IP=$(kubectl get service chatbot-app -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+            [ -n "$IP" ] && break
+            sleep 10
+          done
+          if [ -z "$IP" ]; then
+            echo "::error::The service did not get a public IP in time."
+            exit 1
+          fi
+          curl --fail --silent --show-error --retry 10 --retry-delay 10 --retry-all-errors "http://$IP/health"
+          echo
+          echo "App URL: http://$IP/docs" >> "$GITHUB_STEP_SUMMARY"

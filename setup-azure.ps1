@@ -19,7 +19,7 @@ function Invoke-AzCli {
 $account = Invoke-AzCli account show -o json | ConvertFrom-Json
 Write-Host "Using subscription: $($account.name)"
 
-foreach ($provider in "Microsoft.App", "Microsoft.OperationalInsights", "Microsoft.ContainerRegistry", "Microsoft.ManagedIdentity") {
+foreach ($provider in "Microsoft.App", "Microsoft.OperationalInsights", "Microsoft.ContainerRegistry", "Microsoft.ManagedIdentity", "Microsoft.ContainerService") {
     Write-Host "Registering $provider ..."
     Invoke-AzCli provider register --namespace $provider --wait
 }
@@ -32,6 +32,8 @@ $deploy = Invoke-AzCli identity create -g $ResourceGroup -n chatbot-github-ident
 $pull = Invoke-AzCli identity create -g $ResourceGroup -n chatbot-pull-identity -o json | ConvertFrom-Json
 
 Invoke-AzCli role assignment create --assignee-object-id $deploy.principalId --assignee-principal-type ServicePrincipal --role Contributor --scope $group.id -o none
+# Lets the pipeline create an AKS cluster with the registry attached (that needs a role assignment).
+Invoke-AzCli role assignment create --assignee-object-id $deploy.principalId --assignee-principal-type ServicePrincipal --role "Role Based Access Control Administrator" --scope $group.id -o none
 Invoke-AzCli role assignment create --assignee-object-id $pull.principalId --assignee-principal-type ServicePrincipal --role AcrPull --scope $group.id -o none
 
 # GitHub uses one of two subject formats, depending on how old the repository is.
